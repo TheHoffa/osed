@@ -21,8 +21,14 @@
 #
 # Usage:
 #   ./install-mona.sh                 # stage the payload into ~/mona-share
+#   OFFLINE=1 ./install-mona.sh       # use offline/ only, never the network
+#   OFFLINE=0 ./install-mona.sh       # ignore offline/, always download
+#   SAVE_OFFLINE=1 ./install-mona.sh  # also copy what it fetches into offline/
+#   LIST=1 ./install-mona.sh          # print "filename|url" per line and exit
 #   SHAREDIR=/tmp/mona ./install-mona.sh
-#   FORCE=1 ./install-mona.sh         # re-download everything
+#   FORCE=1 ./install-mona.sh         # ignore offline/ and re-download everything
+#
+# Lookup order per file: already staged in $SHAREDIR -> offline/ -> download.
 #
 set -uo pipefail
 
@@ -32,8 +38,13 @@ FORCE="${FORCE:-0}"
 RDP_USER="${RDP_USER:-Offsec}"
 RDP_HOST="${RDP_HOST:-<windows-vm-ip>}"
 WEW_SRC="${WEW_SRC:-}"   # custom WinDBG workspace; auto-detected when empty
+OFFLINE="${OFFLINE:-auto}"         # auto = offline/ first then network
+                                   # 1 = never download, 0 = ignore offline/
+SAVE_OFFLINE="${SAVE_OFFLINE:-0}"  # 1 = vendor what we fetch into offline/
+LIST="${LIST:-0}"                  # 1 = print the manifest and exit
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OFFLINEDIR="${OFFLINEDIR:-$SCRIPT_DIR/offline}"
 SHARE="\\\\tsclient\\$SHARENAME"
 
 # versions (bump here, filenames below follow)
@@ -75,6 +86,13 @@ say()  { echo -e "[+] $*"; }
 note() { echo -e "[=] $*"; }
 warn() { echo -e "[!] $*" >&2; }
 
+manifest_hash() {
+    # hash for <name> from offline/SHA256SUMS, for the files PyPI publishes none
+    # for (the python.org installers, the Corelan zips). Empty when not listed.
+    [[ -f "$OFFLINEDIR/SHA256SUMS" ]] || return 0
+    awk -v n="$1" '$2 == n { print $1; exit }' "$OFFLINEDIR/SHA256SUMS"
+}
+
 verify() {
     # verify <path>: size, optional sha256, and "did we get an HTML error page"
     local path="$1" name="${1##*/}" size want got
@@ -90,7 +108,10 @@ verify() {
         return 1
     fi
 
+    # a hardcoded PyPI hash always wins over the local manifest, so a tampered
+    # offline/ copy cannot authorise itself by shipping a matching line
     want="${SHA256[$name]:-}"
+    [[ -z "$want" ]] && want="$(manifest_hash "$name")"
     if [[ -n "$want" ]] && command -v sha256sum >/dev/null; then
         got=$(sha256sum "$path" | cut -d' ' -f1)
         if [[ "$got" != "$want" ]]; then
@@ -113,6 +134,23 @@ fetch() {
         return 0
     fi
 
+    local src="$OFFLINEDIR/$name"
+    if [[ -f "$src" && "$FORCE" != "1" && "$OFFLINE" != "0" ]]; then
+        cp -f "$src" "$dest"
+        if verify "$dest"; then
+            note "from offline/: $name"
+            return 0
+        fi
+        warn "offline/$name failed verification - ignoring that copy"
+        rm -f "$dest"
+    fi
+
+    if [[ "$OFFLINE" == "1" ]]; then
+        warn "OFFLINE=1 but $name is not usable in $OFFLINEDIR"
+        fail=1
+        return 1
+    fi
+
     note "downloading $name"
     if ! wget -q --show-progress --tries=3 --timeout=30 -O "$dest" "$url"; then
         warn "failed to download $url"
@@ -125,15 +163,50 @@ fetch() {
         fail=1
         return 1
     fi
+
+    if [[ "$SAVE_OFFLINE" == "1" ]]; then
+        mkdir -p "$OFFLINEDIR"
+        cp -f "$dest" "$src"
+        note "vendored into offline/: $name"
+    fi
 }
+
+if [[ "$LIST" == "1" ]]; then
+    for item in "${DOWNLOADS[@]}"; do
+        echo "$item"
+    done
+    exit 0
+fi
 
 mkdir -p "$SHAREDIR"
 say "staging payload in $SHAREDIR"
+[[ "$OFFLINE" == "1" ]] && note "OFFLINE=1 - using $OFFLINEDIR only, no downloads"
+[[ "$OFFLINE" == "0" ]] && note "OFFLINE=0 - ignoring $OFFLINEDIR, downloading everything"
+[[ "$OFFLINE" != "0" && -d "$OFFLINEDIR" ]] && note "offline payload: $OFFLINEDIR"
 
 for item in "${DOWNLOADS[@]}"; do
     fetch "$item"
 done
 
+
+if [[ "$SAVE_OFFLINE" == "1" ]]; then
+    if compgen -G "$OFFLINEDIR/*" >/dev/null; then
+        # written outside the directory so the manifest never hashes its own
+        # temp file into itself
+        tmpsums="$(mktemp)"
+        rm -f "$OFFLINEDIR/SHA256SUMS"
+        if ( cd "$OFFLINEDIR" && sha256sum -- * ) > "$tmpsums"; then
+            mv "$tmpsums" "$OFFLINEDIR/SHA256SUMS"
+            say "wrote $OFFLINEDIR/SHA256SUMS"
+        else
+            rm -f "$tmpsums"
+            warn "could not write $OFFLINEDIR/SHA256SUMS"
+            fail=1
+        fi
+    else
+        warn "SAVE_OFFLINE=1 but nothing landed in $OFFLINEDIR"
+    fi
+fi
 
 # your custom WinDBG workspace, if you keep one in the repo. Not downloadable,
 # so it is copied from workspace/ (or next to this script, or $WEW_SRC).
