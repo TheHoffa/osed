@@ -10,6 +10,8 @@
 #     $env:MONA_DIR      = 'C:\Tools\mona3'          where mona.py lives
 #     $env:MONA_PY2_FIRST= '1'                       put Python 2.7 first in PATH
 #     $env:MONA_WEW      = 'C:\osed-workspace.WEW'   where to install the .WEW
+#     $env:MONA_EXPORT_WORKSPACE = '1'               export the registry
+#                                                    workspace back to the share
 #     $env:MONA_MIN_PY3  = '3.9.13'                  minimum acceptable 3.9.x
 #     $env:MONA_MIN_PY2  = '2.7.18'                  minimum acceptable 2.7.x
 #     $env:MONA_NO_UNINSTALL = '1'                   keep an existing Python
@@ -370,11 +372,37 @@ function Register-Dll {
 }
 
 function Install-Workspace {
+    # Two ways to get a layout in, and they are not equivalent:
+    #
+    #   .reg  - imported into HKCU\Software\Microsoft\Windbg, which is where
+    #           WinDBG keeps its base workspace. Loaded automatically at every
+    #           start, silently. Nothing has to pass -WF.
+    #
+    #   .WEW  - a workspace file, loaded with -WF. WinDBG shows a Security
+    #           Warning ("workspaces can execute arbitrary executables") EVERY
+    #           time one is loaded from a file. There is no switch to suppress
+    #           it, so this is the fallback, not the default.
+    #
+    # Returns @{ Mode = 'registry' | 'file' | 'none'; Path = <what was used> }.
+    $reg = Get-ChildItem $InstallDir -Filter '*.reg' -File -ErrorAction SilentlyContinue |
+           Select-Object -First 1
+    if ($reg) {
+        Write-Step "importing WinDBG workspace from $($reg.Name)"
+        # reg.exe writes to the hive of the user running it - this script, i.e.
+        # the elevated account. Debug as the same account you installed as.
+        Invoke-Exe -FilePath "$env:WINDIR\System32\reg.exe" `
+            -Arguments @('import', "`"$($reg.FullName)`"") `
+            -Label "reg import $($reg.Name)" -NonFatal
+        Write-Note "    imported into HKCU\Software\Microsoft\Windbg for $env:USERNAME"
+        Write-Note '    loads automatically at WinDBG start - no -WF, no Security Warning'
+        return @{ Mode = 'registry'; Path = $reg.Name }
+    }
+
     $wew = Get-ChildItem $InstallDir -Filter '*.wew' -File -ErrorAction SilentlyContinue |
            Select-Object -First 1
     if (-not $wew) {
-        Write-Note 'no .WEW workspace in the payload - skipping (it is optional)'
-        return $null
+        Write-Note 'no workspace in the payload - skipping (it is optional)'
+        return @{ Mode = 'none'; Path = $null }
     }
     $target = if ($env:MONA_WEW) { $env:MONA_WEW } else { "C:\$($wew.Name)" }
     Write-Step "installing WinDBG workspace to $target"
@@ -385,7 +413,24 @@ function Install-Workspace {
     # WinDBG writes the workspace back on exit, so never clobber an existing one
     Backup-File $target
     Copy-Item $wew.FullName $target -Force
-    return $target
+    Write-Problem '    a .WEW is loaded with -WF, so WinDBG will show its Security Warning'
+    Write-Problem '    on every launch. Ship a .reg in workspace/ instead - see the README.'
+    return @{ Mode = 'file'; Path = $target }
+}
+
+function Export-Workspace {
+    # Capture the layout currently in the registry so it can be committed to
+    # workspace/ and imported on the next VM with no dialog at all.
+    param([string]$Destination)
+    $key = 'HKCU\Software\Microsoft\Windbg'
+    if (-not (Test-Path "HKCU:\Software\Microsoft\Windbg")) {
+        Write-Problem 'nothing to export - WinDBG has no saved workspace yet'
+        return $false
+    }
+    Invoke-Exe -FilePath "$env:WINDIR\System32\reg.exe" `
+        -Arguments @('export', "`"$key`"", "`"$Destination`"", '/y') `
+        -Label "reg export -> $Destination" -NonFatal
+    return (Test-Path $Destination)
 }
 
 function Set-MonaConfig {
@@ -501,7 +546,7 @@ endlocal
 }
 
 function Show-Summary {
-    param($Installed, $Mona, [bool]$Ok, $Wew, $WorkFolder)
+    param($Installed, $Mona, [bool]$Ok, $Wew, $WorkFolder, $Workspace)
 
     $def = $Installed | Where-Object { $_.Selector -like '-3*' } | Select-Object -First 1
     if (-not $def) { $def = $Installed[0] }
@@ -517,7 +562,17 @@ function Show-Summary {
     Write-Host 'Paths:' -ForegroundColor Cyan
     Write-Host "    mona.ini       $Mona\mona.ini"
     Write-Host "    mona output    $WorkFolder\<process name>   (created on first write)"
-    if ($Wew) { Write-Host "    workspace      $Wew" }
+    if ($Workspace -and $Workspace.Mode -eq 'registry') {
+        Write-Host "    workspace      registry (imported from $($Workspace.Path))"
+    } elseif ($Wew) {
+        Write-Host "    workspace      $Wew   (loaded with -WF; shows a Security Warning each time)"
+    }
+    if (Test-Path (Join-Path $Mona 'attach-process.ps1')) {
+        Write-Host ''
+        Write-Host 'Attach to a target:' -ForegroundColor Cyan
+        Write-Host "    $Mona\attach-process.ps1 -process-name <name>"
+        Write-Host "    $Mona\attach-process.ps1 -service-name <svc> -process-name <name> -commands 'bp mod!func'"
+    }
     Write-Host ''
     Write-Host 'Pin the launcher: Desktop > "WinDBG x86 mona3 (py3)" > right-click > Pin to taskbar' -ForegroundColor Cyan
     Write-Host ''
@@ -762,6 +817,15 @@ foreach ($name in @('mona.py','windbglib.py')) {
     }
 }
 
+# attach-process.ps1 is optional - only present if it was staged
+$attach = Get-Payload -Include 'attach-process.ps1'
+if ($attach) {
+    Copy-Item $attach.FullName (Join-Path $MonaDir 'attach-process.ps1') -Force
+    Write-Note "    $MonaDir\attach-process.ps1"
+} else {
+    Write-Note '    no attach-process.ps1 in the payload - skipping (optional)'
+}
+
 # -- 7. PATH -----------------------------------------------------------------
 # pykd-ext picks the interpreter via !py -<ver>, so PATH order is only about
 # what plain 'python' means in a shell. Python 3 first unless asked otherwise.
@@ -783,8 +847,21 @@ $workFolder = Join-Path $MonaDir 'workingfolders'
 New-Item -ItemType Directory -Path $workFolder -Force | Out-Null
 Write-Step 'configuring mona working folder'
 Set-MonaConfig -Ini (Join-Path $MonaDir 'mona.ini') -Settings @{ workingfolder = "$workFolder\%p" }
-$wewInstalled = Install-Workspace
+$ws = Install-Workspace
+# only a file workspace needs -WF; a registry one loads by itself
+$wewInstalled = if ($ws.Mode -eq 'file') { $ws.Path } else { $null }
 Write-Launchers -Installed $installed -DbgRoot $dbgRoot -Mona $MonaDir -WorkFolder $workFolder -Wew $wewInstalled
+
+# MONA_EXPORT_WORKSPACE=1 writes the layout now in the registry back to the
+# share, ready to commit to workspace/ so the next VM imports it silently
+if ($env:MONA_EXPORT_WORKSPACE -eq '1') {
+    Write-Step 'exporting the current WinDBG workspace'
+    $dest = Join-Path $ShareRoot 'osed-workspace.reg'
+    if (Export-Workspace -Destination $dest) {
+        Write-Note "    $dest"
+        Write-Note '    commit it as workspace/osed-workspace.reg'
+    }
+}
 
 # -- 9. verify ---------------------------------------------------------------
 Write-Step 'verifying interpreters'
@@ -796,4 +873,4 @@ foreach ($t in $installed) {
 }
 
 # -- done --------------------------------------------------------------------
-Show-Summary -Installed $installed -Mona $MonaDir -Ok $ok -Wew $wewInstalled -WorkFolder $workFolder
+Show-Summary -Installed $installed -Mona $MonaDir -Ok $ok -Wew $wewInstalled -WorkFolder $workFolder -Workspace $ws

@@ -23,16 +23,18 @@ One install, two interpreters:
 .
 ├── install-mona.sh          # run on Kali: stage the payload into a share folder
 ├── install-mona.ps1         # run in the VM (elevated): install everything
+├── attach-process.ps1       # run in the VM: attach WinDBG+mona to a process/service
 ├── offline/                 # optional: the payload itself, committed to the repo
 │   ├── SHA256SUMS
 │   ├── python-3.9.13.exe
 │   └── ...
 └── workspace/
-    └── osed-workspace.WEW   # optional: your own WinDBG workspace
+    └── osed-workspace.reg   # optional: your own WinDBG workspace
 ```
 
-Drop your `.WEW` in `workspace/` and it gets installed automatically. 
-Omit it and that step is skipped.
+Drop a workspace in `workspace/` and it gets installed automatically; omit it
+and that step is skipped. Prefer a `.reg` — it imports silently. A `.WEW` works
+too, but WinDBG shows a Security Warning on every launch (see **Workspaces**).
 
 `install-mona.ps1` is source, not payload — it never goes in `offline/`, and is always taken from the clone.
 
@@ -160,7 +162,8 @@ If an uninstall is refused or fails, whatever survived is used in place rather t
 |---|---|---|
 | `MONA_SHARE` | `\\tsclient\mona-share` | payload location |
 | `MONA_DIR` | `C:\Tools\mona3` | where `mona.py` lives |
-| `MONA_WEW` | `C:\<staged name>` | where to install the workspace |
+| `MONA_WEW` | `C:\<staged name>` | where to install a `.WEW` (ignored for a `.reg`) |
+| `MONA_EXPORT_WORKSPACE` | unset | `1` exports the registry workspace back to the share |
 | `MONA_PY2_FIRST` | unset | put Python 2.7 ahead of 3.9 in `PATH` |
 | `MONA_MIN_PY3` | `3.9.13` | minimum acceptable 3.9.x |
 | `MONA_MIN_PY2` | `2.7.18` | minimum acceptable 2.7.x |
@@ -196,6 +199,68 @@ as !mona !py -3.9 C:\Tools\mona3\mona.py
 ```
 
 Note the explicit `-3.9`. Bare `!py` uses whichever interpreter pykd-ext has marked as default, which is ambiguous once two are installed.
+
+## Attaching to a target
+
+`attach-process.ps1` starts a process or service, attaches WinDBG to it, and bootstraps mona — same command line as [epi052's original](https://github.com/epi052/osed-scripts), rewired for this setup.
+
+```powershell
+# attach and run
+.\attach-process.ps1 -process-name syncbrs
+
+# launch the binary first, then attach
+.\attach-process.ps1 -path 'C:\Tools\syncbreeze\syncbrs.exe' -process-name syncbrs
+
+# start a service, attach, set a breakpoint; restart the service on exit
+.\attach-process.ps1 -service-name fastbackserver -process-name fastbackserver -commands 'bp fastbackserver!recvfrom'
+```
+
+It always runs `!load pykd` and defines `!mona` before your own commands, so mona is there the moment the debugger breaks in. Extra switches: `-Py2` bootstraps on 2.7 instead of 3.9, `-NoMona` skips the bootstrap, and `-Workspace` / `-MonaPath` / `-WinDbg` override the canonical paths.
+
+Differences from the original worth knowing:
+
+| | original | here |
+|---|---|---|
+| windbg.exe | path inferred from `[IntPtr]::Size` — the bitness of the *PowerShell process*, not the OS, so 32-bit PowerShell on 64-bit Windows picks a path that does not exist | probes the installed Windows Kits for the file |
+| workspace | hardcoded `c:\windbg_custom.wew` | `C:\osed-workspace.WEW`, skipped with a warning if absent |
+| mona | not loaded at all | `!load pykd` + `as !mona !py -3.9 ...` before your commands |
+| interpreter | n/a | pinned with `-3.9`; bare `!py` is ambiguous once two Pythons are registered |
+| service restart | loops forever if the service never starts | gives up after ~30s and says so |
+
+The bootstrap deliberately does **not** include `!mona config -set workingfolder`. WinDBG parses a whole command line before running any of it, so the `!mona` alias created by `as` on that line is not substituted into commands after it — the config call is read as a call to a `mona` extension and silently does nothing. That setting lives in `mona.ini` instead, written at install time.
+
+### Workspaces
+
+Put a **`.reg`** in `workspace/` and the installer imports it into `HKCU\Software\Microsoft\Windbg`, which is where WinDBG keeps the base workspace it loads at every start. Nothing passes `-WF`, and no dialog appears. This is the supported path: clone, run, done.
+
+A **`.WEW`** in `workspace/` still works, but it is a fallback. A workspace loaded from a *file* makes WinDBG show
+
+> You should only open workspaces from trustworthy sources because workspaces can execute arbitrary executables. Would you like to open this workspace?
+
+on **every** launch. There is no command-line switch or registry value to suppress it — `-Q` is a different prompt (*Save Workspace?* on exit). The only way to not see it is to not load from a file.
+
+If both are present the `.reg` wins.
+
+#### Turning a .WEW into a .reg (once, ever)
+
+On a VM where the installer has already run:
+
+```powershell
+windbg.exe -WF C:\osed-workspace.WEW     # OK on the warning, one last time
+```
+
+`File > Save Workspace` (not *Save Workspace As*), then close WinDBG. That writes the layout into the registry. Now re-run the installer with the export switch:
+
+```powershell
+$env:MONA_EXPORT_WORKSPACE = '1'
+powershell -ExecutionPolicy Bypass -File \\tsclient\mona-share\install-mona.ps1
+```
+
+It drops `osed-workspace.reg` in the share. Commit it as `workspace/osed-workspace.reg`, delete the `.WEW`, and every VM from then on comes up with your layout and never shows the dialog.
+
+Do the *Save Workspace* step with **nothing attached**. A workspace records the process WinDBG was attached to when it was saved and reattaches to it on load, so one saved mid-session will tear down a later attach and leave `Debuggee not connected` in the status bar — the target's `ModLoad` lines appear, then the session is gone.
+
+`reg import` writes to the hive of the account running the installer, so debug as the account you installed as.
 
 ## Troubleshooting
 
