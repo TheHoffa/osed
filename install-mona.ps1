@@ -100,6 +100,35 @@ function Write-Step    { param($m) Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Note    { param($m) Write-Host "[=] $m" }
 function Write-Problem { param($m) Write-Host "[!] $m" -ForegroundColor Yellow }
 
+function Enable-TrustedInstaller {
+    # Python 2.7's MSI installs Microsoft.VC90.CRT as a side-by-side assembly,
+    # which goes through Component Based Servicing. CBS needs the Windows
+    # Modules Installer service; when it is Disabled the MSI dies with
+    #   Error 1935 ... HRESULT: 0x80070422   (ERROR_SERVICE_DISABLED)
+    # and msiexec returns a bare 1603. Hardened and trimmed VM images often
+    # ship with it disabled, so make sure it can start before installing.
+    $svc = Get-Service -Name TrustedInstaller -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        Write-Problem 'Windows Modules Installer (TrustedInstaller) not present - assembly installs may fail'
+        return
+    }
+    $start = (Get-CimInstance Win32_Service -Filter "Name='TrustedInstaller'" -ErrorAction SilentlyContinue).StartMode
+    if ($start -eq 'Disabled') {
+        Write-Step 'enabling Windows Modules Installer (TrustedInstaller)'
+        Write-Note '    it is Disabled; side-by-side assembly installs need it (MSI error 1935)'
+        Set-Service -Name TrustedInstaller -StartupType Manual -ErrorAction SilentlyContinue
+        $now = (Get-CimInstance Win32_Service -Filter "Name='TrustedInstaller'" -ErrorAction SilentlyContinue).StartMode
+        if ($now -eq 'Disabled') {
+            Write-Problem '    could not enable it - Python 2.7 will likely fail with 1603'
+            return
+        }
+        Write-Note '    start type is now Manual'
+    }
+    if ((Get-Service -Name TrustedInstaller).Status -ne 'Running') {
+        Start-Service -Name TrustedInstaller -ErrorAction SilentlyContinue
+    }
+}
+
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
@@ -128,6 +157,12 @@ function Invoke-Exe {
     $p = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru
     if ($p.ExitCode -ne 0) {
         $msg = "$Label exited with code $($p.ExitCode)"
+        # 1603 is MSI's catch-all; the reason is only in the verbose log
+        if ($p.ExitCode -eq 1603) {
+            Write-Problem 'MSI 1603 is generic - the real cause is in the install log:'
+            Write-Problem "  Select-String `"$InstallDir\*.install.log`" -Pattern 'Return value 3' -Context 12,2"
+            Write-Problem '  error 1935 + 0x80070422 there means TrustedInstaller is disabled'
+        }
         if ($NonFatal) { Write-Problem $msg } else { throw $msg }
     }
 }
@@ -395,6 +430,15 @@ function Install-Workspace {
             -Label "reg import $($reg.Name)" -NonFatal
         Write-Note "    imported into HKCU\Software\Microsoft\Windbg for $env:USERNAME"
         Write-Note '    loads automatically at WinDBG start - no -WF, no Security Warning'
+        # A .WEW left on disk by an earlier run keeps the Security Warning
+        # alive: attach-process.ps1 falls back to it, and anything still
+        # passing -WF finds it. Move it out of the way.
+        foreach ($stale in @("C:\osed-workspace.WEW", $env:MONA_WEW)) {
+            if ($stale -and (Test-Path $stale)) {
+                Backup-File $stale
+                Write-Note "    retired stale workspace file $stale"
+            }
+        }
         return @{ Mode = 'registry'; Path = $reg.Name }
     }
 
@@ -647,6 +691,8 @@ if ($dbgRoot) {
 }
 
 # -- 2. VC++ 2010 SP1 x86 runtime (needed by pykd-ext / DIA) -----------------
+Enable-TrustedInstaller
+
 $vc = Get-Payload -Include 'vc2010_runtime_redist_x86.exe'
 if ($vc) {
     Write-Step 'installing VC++ 2010 SP1 redistributable (x86)'
